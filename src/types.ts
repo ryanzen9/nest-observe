@@ -1,3 +1,4 @@
+import type { Instrumentation } from '@opentelemetry/instrumentation';
 import type { LogRecordExporter } from '@opentelemetry/sdk-logs';
 import type { MetricReader } from '@opentelemetry/sdk-metrics';
 import type { SpanExporter } from '@opentelemetry/sdk-trace-base';
@@ -45,6 +46,13 @@ export interface ObserveOptions {
   /** Throws synchronous initialization failures instead of degrading to an inactive handle. */
   failFast?: boolean;
   exporters?: ObserveExporters;
+  /**
+   * Extra OpenTelemetry instrumentations, such as pg, ioredis, or redis.
+   * They are registered with the active tracer, meter, and logger providers and disabled on shutdown.
+   * Only modules loaded after registration are patched. When a runtime is already active, a later
+   * observe() or ObserveModule.forRoot() appends these and leaves the rest of that runtime's config in place.
+   */
+  instrumentations?: readonly Instrumentation[];
 }
 
 export interface ResolvedObserveConfig {
@@ -72,6 +80,8 @@ export interface ResolvedObserveConfig {
   diagnosticLogging: boolean;
   failFast: boolean;
   exporters?: ObserveExporters;
+  /** Instrumentations captured from the call that started this runtime. Later additions are not written back. */
+  instrumentations?: readonly Instrumentation[];
 }
 
 export interface ObserveHandle {
@@ -81,4 +91,10 @@ export interface ObserveHandle {
   readonly config: Readonly<ResolvedObserveConfig>;
   forceFlush(): Promise<void>;
   shutdown(): Promise<void>;
+  /**
+   * Registers instrumentations against the active providers.
+   * Instances already registered on this handle are ignored.
+   * Inactive and stopped handles ignore the call.
+   */
+  addInstrumentations(instrumentations: readonly Instrumentation[]): void;
 }
