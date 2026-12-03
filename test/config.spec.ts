@@ -1,3 +1,4 @@
+import type { Instrumentation } from '@opentelemetry/instrumentation';
 import { describe, expect, it } from 'vitest';
 import { resolveObserveConfig } from '../src/config';
 
@@ -65,5 +66,13 @@ describe('resolveObserveConfig', () => {
   it('honors standard always_on and always_off sampler names', () => {
     expect(resolveObserveConfig({}, { OTEL_TRACES_SAMPLER: 'always_off' }).sampling).toBe(0);
     expect(resolveObserveConfig({}, { OTEL_TRACES_SAMPLER: 'always_on', OTEL_TRACES_SAMPLER_ARG: '0' }).sampling).toBe(1);
+  });
+
+  it('keeps caller-supplied instrumentations and omits them by default', () => {
+    const instrumentation = { instrumentationName: 'pg' } as Instrumentation;
+    const config = resolveObserveConfig({ instrumentations: [instrumentation] });
+
+    expect(config.instrumentations).toEqual([instrumentation]);
+    expect(resolveObserveConfig({}).instrumentations).toBeUndefined();
   });
 });

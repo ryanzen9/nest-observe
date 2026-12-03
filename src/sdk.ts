@@ -48,6 +48,7 @@ class InactiveObserveHandle implements ObserveRuntime {
   get lastError(): ObserveErrorEvent | undefined { return this.diagnostics.lastError; }
   forceFlush(): Promise<void> { return Promise.resolve(); }
   shutdown(): Promise<void> { return Promise.resolve(); }
+  addInstrumentations(_instrumentations: readonly Instrumentation[]): void {}
 }
 
 class ActiveObserveHandle implements ObserveRuntime {
@@ -69,6 +70,14 @@ class ActiveObserveHandle implements ObserveRuntime {
 
   get status(): ObserveStatus { return this.diagnostics.status; }
   get lastError(): ObserveErrorEvent | undefined { return this.diagnostics.lastError; }
+
+  addInstrumentations(next: readonly Instrumentation[]): void {
+    if (this.stopped || next.length === 0) return;
+    const added = uniqueNewInstrumentations(this.instrumentations, next);
+    if (added.length === 0) return;
+    registerObserveInstrumentations(added, this.tracerProvider, this.meterProvider, this.loggerProvider);
+    this.instrumentations.push(...added);
+  }
 
   async forceFlush(): Promise<void> {
     await this.runSafely('forceFlush', [
@@ -216,8 +225,40 @@ function createLoggerProvider(
   return provider;
 }
 
+function uniqueNewInstrumentations(
+  existing: readonly Instrumentation[],
+  next: readonly Instrumentation[],
+): Instrumentation[] {
+  const seen = new Set<Instrumentation>(existing);
+  const added: Instrumentation[] = [];
+  for (const instrumentation of next) {
+    if (seen.has(instrumentation)) continue;
+    seen.add(instrumentation);
+    added.push(instrumentation);
+  }
+  return added;
+}
+
+function registerObserveInstrumentations(
+  instrumentations: Instrumentation[],
+  tracerProvider: NodeTracerProvider | undefined,
+  meterProvider: MeterProvider | undefined,
+  loggerProvider: LoggerProvider | undefined,
+): void {
+  if (instrumentations.length === 0) return;
+  registerInstrumentations({
+    instrumentations,
+    ...(tracerProvider ? { tracerProvider } : {}),
+    ...(meterProvider ? { meterProvider } : {}),
+    ...(loggerProvider ? { loggerProvider } : {}),
+  });
+}
+
 export function observe(options: ObserveOptions = {}): ObserveRuntime {
-  if (activeRuntime?.started) return activeRuntime;
+  if (activeRuntime?.started) {
+    if (options.instrumentations?.length) activeRuntime.addInstrumentations(options.instrumentations);
+    return activeRuntime;
+  }
   const config = resolveObserveConfig(options);
   const diagnostics = new ObserveDiagnostics(config.diagnosticLogging, options.onError);
   if (!config.enabled) {
@@ -281,12 +322,9 @@ export function observe(options: ObserveOptions = {}): ObserveRuntime {
         providerTracing: config.providerTracing,
         controllerTracing: config.controllerTracing,
       }));
-      registerInstrumentations({
-        instrumentations,
-        ...(tracerProvider ? { tracerProvider } : {}),
-        ...(meterProvider ? { meterProvider } : {}),
-      });
     }
+    instrumentations.push(...uniqueNewInstrumentations(instrumentations, config.instrumentations ?? []));
+    registerObserveInstrumentations(instrumentations, tracerProvider, meterProvider, loggerProvider);
     const runtime = new ActiveObserveHandle(
       config,
       tracerProvider,

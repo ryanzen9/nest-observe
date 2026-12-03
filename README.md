@@ -60,72 +60,89 @@ Module-only 模式还会注册一个全局 Nest interceptor，补采因 HTTP 模
 
 ## 可选 Instrumentation
 
-核心包不内置 Prisma、Redis 或其他数据库客户端 instrumentation。应用只安装自己实际使用的适配包，并在目标客户端被加载之前注册：
+核心包不内置 pg、ioredis、Redis、Prisma 或其他数据库客户端 instrumentation，这些包也不会成为 `@ryanzeng/nest-observe` 的依赖。应用只安装自己实际使用的适配包，再通过 `instrumentations` 交给 `observe()` 或 `ObserveModule.forRoot()`。类型是 `@opentelemetry/instrumentation` 的 `Instrumentation[]`。
 
 ```bash
-# Prisma
-pnpm add @prisma/instrumentation
+# node-postgres
+pnpm add @opentelemetry/instrumentation-pg
+
+# ioredis
+pnpm add @opentelemetry/instrumentation-ioredis
 
 # node-redis
 pnpm add @opentelemetry/instrumentation-redis
 
-# ioredis
-pnpm add @opentelemetry/instrumentation-ioredis
+# Prisma
+pnpm add @prisma/instrumentation
 
 # Pino / Winston（日志类，见"自动采集内容 → Logs"）
 pnpm add @opentelemetry/instrumentation-pino
 pnpm add @opentelemetry/instrumentation-winston
 ```
 
-创建一个只负责注册应用级 instrumentation 的文件，例如 `src/observability.instrumentation.ts`：
+`traces` 或 `metrics` 开启时，这些 instrumentation 会和内置的 HTTP、Nest instrumentation 放进同一次 `registerInstrumentations`，并传入当时已经创建的 tracer、meter、logger provider。`shutdown()` 时一并 `disable()`。同一实例重复传入只会注册一次。即使 `traces: false` 且 `metrics: false`（此时会跳过内置 HTTP / Nest instrumentation），传入的 instrumentation 仍会注册。不需要再手动调用 `registerInstrumentations`，也不要创建第二个 `NodeTracerProvider` 或第二套 OTLP exporter。
+
+### 通过 observe({ instrumentations }) 注册
+
+要在 `pg` / `ioredis` 被加载之前完成 patch，请在入口最早处调用 `observe()`，或把下面的文件放在 `@nestjs/core` 和业务模块之前导入：
 
 ```ts
-import { registerInstrumentations } from '@opentelemetry/instrumentation';
-import { PrismaInstrumentation } from '@prisma/instrumentation';
+// src/observability.ts
+import { PgInstrumentation } from '@opentelemetry/instrumentation-pg';
 import { IORedisInstrumentation } from '@opentelemetry/instrumentation-ioredis';
+import { observe } from '@ryanzeng/nest-observe';
 
-export const unregisterApplicationInstrumentations = registerInstrumentations({
+observe({
   instrumentations: [
-    new PrismaInstrumentation(),
+    new PgInstrumentation(),
     new IORedisInstrumentation(),
   ],
 });
 ```
 
-如果应用使用的是 `redis` 包而不是 `ioredis`，替换为：
-
 ```ts
-import { RedisInstrumentation } from '@opentelemetry/instrumentation-redis';
-
-new RedisInstrumentation();
-```
-
-然后将注册文件放在应用入口的最前面。使用早期 `register` 初始化时：
-
-```ts
-import './observability.instrumentation';
-import '@ryanzeng/nest-observe/register';
+// src/main.ts
+import './observability';
 import { NestFactory } from '@nestjs/core';
 import { AppModule } from './app.module';
 ```
 
-仅使用 `ObserveModule.forRoot()` 时同样先加载应用级 instrumentation：
+如果应用使用的是 `redis` 包而不是 `ioredis`，把对应项换成 `@opentelemetry/instrumentation-redis` 的 `RedisInstrumentation`。
+
+### 通过 ObserveModule.forRoot({ instrumentations }) 注册
 
 ```ts
-import './observability.instrumentation';
-import { NestFactory } from '@nestjs/core';
-import { AppModule } from './app.module';
+import { Module } from '@nestjs/common';
+import { PgInstrumentation } from '@opentelemetry/instrumentation-pg';
+import { IORedisInstrumentation } from '@opentelemetry/instrumentation-ioredis';
+import { ObserveModule } from '@ryanzeng/nest-observe';
+
+@Module({
+  imports: [
+    ObserveModule.forRoot({
+      instrumentations: [
+        new PgInstrumentation(),
+        new IORedisInstrumentation(),
+      ],
+    }),
+  ],
+})
+export class AppModule {}
 ```
 
-应用级 instrumentation 会使用 `nest-observe` 注册的全局 tracer provider，因此不应再创建第二个 `NodeTracerProvider` 或第二套 OTLP exporter。对于会重排 import 的 bundler，生产环境应使用 Node 的 `--require`（CommonJS）或 `--import`（ESM）预加载编译后的 instrumentation 文件，确保它早于 Prisma/Redis 客户端执行。
+### 只会 patch 注册之后加载的模块
 
-### 为什么必须放在入口第一条 import
+这些 instrumentation 只会 patch 注册之后才 require / import 的模块。OTel 通过 hook Node 的模块加载器工作：目标模块（如 `pg`、`ioredis`）第一次被加载时，hook 替换它的导出；模块一旦进入 `require.cache`，加载流程不会再走一遍，hook 也不会再触发。ESM 命名空间只读，CJS 下应用已经持有的类引用同样不受事后修改缓存的影响。
 
-OTel instrumentation 通过 hook Node 的模块加载器工作：当目标模块（如 `@prisma/client`）第一次被 require/import 时，hook 替换它的导出（`PrismaClient` 类等）；模块一旦进入 `require.cache`，加载流程不会再走一遍，hook 永远不会再触发。事后补救也不可行——ESM 命名空间只读，CJS 下应用已持有的类引用也不受缓存修改影响。
+因此，要覆盖启动期间就会加载的客户端，请使用 `observe({ instrumentations })`，或一个自定义早入口文件，并在 `@nestjs/core` 与业务模块之前导入。`ObserveModule.forRoot()` 运行在 Nest 模块初始化阶段，客户端往往已经随 AppModule 的依赖图加载过，这时注册可能错过它们。
 
-而 import 的求值顺序是"先 imports、后模块体"：`import { AppModule }` 会把整个依赖图（包括 `PrismaService` → `@prisma/client`）加载完，之后才执行 main.ts 的函数体。因此任何运行在 Nest DI 生命周期里的注册（包括 `ObserveModule.forRoot()`）都晚于客户端加载——这正是 `forRoot()` 不提供第三方客户端 instrumentation 参数的原因，只有 import 声明顺序的第一位早于它。Nest 语义层采集（Controller/Provider 方法）不受此限制：那些对象由 DI 在运行时逐个创建，天然晚于 instrumentation 就位。
+import 的求值顺序是先处理 imports、再执行模块体：`import { AppModule }` 会把整个依赖图（包括 `PgService` → `pg`）加载完，之后才执行 main.ts 的函数体。Nest 语义层采集（Controller / Provider 方法）不受此限制，那些对象由 DI 在运行时创建。官方对"注册过晚"只给出警告（`_warnOnPreloadedModules`），不会补救，所以放错位置通常不会报错，只是 span 不出现。对于会重排 import 的 bundler，生产环境应使用 Node 的 `--require`（CommonJS）或 `--import`（ESM）预加载编译后的入口文件。
 
-OTel 官方对"注册过晚"的处理同样只是警告、无法补救（`_warnOnPreloadedModules`），所以放错位置的注册不会报错，只会静默失效——排查"span 没有出现"问题时，请先检查注册文件是否在入口第一条 import。
+### 单例：后到的 instrumentations 会追加
+
+`observe()` 在进程内只会启动一次。`@ryanzeng/nest-observe/register` 会在 import 时调用无参 `observe()`。之后再次 `observe(options)` 或 `ObserveModule.forRoot(options)` 会返回已经启动的 runtime：`serviceName`、endpoint、`enabled: false` 等配置保持第一次启动的结果，不会被后一次调用覆盖。
+
+后传入的 `instrumentations` 会通过 runtime 的 `addInstrumentations()` 追加到这个正在运行的实例上，按对象实例去重，使用当前的 tracer / meter / logger provider 注册，并在 `shutdown()` 时 `disable()`。因此可以让 `register` 先启动 SDK，再在 `ObserveModule.forRoot({ instrumentations })` 里补上 pg / ioredis。`config.instrumentations` 仍是首次启动时的快照，后追加的实例不会写回该字段。未启动的 handle（`enabled: false`）以及已经 `shutdown()` 的 handle 上调用 `addInstrumentations()` 不会注册任何东西。
 
 ## 装饰器
 
@@ -159,7 +176,7 @@ export class OrderService {
 Traces：
 
 - Node HTTP client/server、Nest Controller/handler、Provider method
-- 应用可按需组合 Prisma、Redis、ioredis 等标准 OpenTelemetry instrumentation
+- 应用可通过 `instrumentations` 按需组合 pg、ioredis、Redis、Prisma 等标准 OpenTelemetry instrumentation
 - `@Trace()` 自定义 span 和自然 parent/child context
 - Controller/Provider 异常事件、错误状态及 stack trace
 
@@ -234,7 +251,7 @@ await telemetry.forceFlush();
 await telemetry.shutdown();
 ```
 
-环境变量方式仍是推荐方式。有合理默认值的配置无需填写。
+环境变量方式仍是推荐方式。有合理默认值的配置无需填写。pg、ioredis 等自定义 instrumentation 见上文「可选 Instrumentation」。
 
 ### 故障诊断
 

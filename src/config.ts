@@ -108,5 +108,6 @@ export function resolveObserveConfig(
     failFast: booleanValue(options.failFast, false),
   };
   if (options.exporters) result.exporters = options.exporters;
+  if (options.instrumentations) result.instrumentations = options.instrumentations;
   return result;
 }
