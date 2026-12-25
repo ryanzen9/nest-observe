@@ -1,1 +1,2 @@
-export * from './nest-compatible-instrumentation';
+export * from './http-instrumentation';
+export * from './nest-instrumentation';

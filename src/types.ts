@@ -1,6 +1,7 @@
+import type { Instrumentation } from '@opentelemetry/instrumentation';
 import type { LogRecordExporter } from '@opentelemetry/sdk-logs';
 import type { MetricReader } from '@opentelemetry/sdk-metrics';
-import type { SpanExporter } from '@opentelemetry/sdk-trace-base';
+import type { SpanExporter } from '@opentelemetry/sdk-trace';
 
 export interface ObserveExporters {
   /** Primarily useful for custom backends and tests. OTLP is used by default. */
@@ -31,10 +32,7 @@ export interface ObserveOptions {
   traces?: boolean;
   logs?: boolean;
   metrics?: boolean;
-  providerTracing?: boolean;
-  controllerTracing?: boolean;
   sampling?: number;
-  allowedHeaders?: string[];
   exportTimeoutMillis?: number;
   metricExportIntervalMillis?: number;
   resourceAttributes?: Record<string, string | number | boolean>;
@@ -45,6 +43,19 @@ export interface ObserveOptions {
   /** Throws synchronous initialization failures instead of degrading to an inactive handle. */
   failFast?: boolean;
   exporters?: ObserveExporters;
+  /**
+   * OpenTelemetry instrumentations registered when this call starts the runtime.
+   * Nothing is registered unless it is listed here: pass SDK-wrapped instrumentations
+   * (`ObserveHttpInstrumentation`, `ObserveNestInstrumentation`) and/or any
+   * third-party OTel-compliant `Instrumentation` instance (for example
+   * `@opentelemetry/instrumentation-pg`).
+   *
+   * They are registered with the active tracer, meter, and logger providers and disabled on
+   * shutdown. Instrumentations only patch modules loaded after registration, so pass them in
+   * the earliest `observe()` call. `observe()` is a process singleton: later calls return the
+   * running runtime unchanged and do not register instrumentations.
+   */
+  instrumentations?: readonly Instrumentation[];
 }
 
 export interface ResolvedObserveConfig {
@@ -62,16 +73,15 @@ export interface ResolvedObserveConfig {
   traces: boolean;
   logs: boolean;
   metrics: boolean;
-  providerTracing: boolean;
-  controllerTracing: boolean;
   sampling: number;
-  allowedHeaders: string[];
   exportTimeoutMillis: number;
   metricExportIntervalMillis: number;
   resourceAttributes: Record<string, string | number | boolean>;
   diagnosticLogging: boolean;
   failFast: boolean;
   exporters?: ObserveExporters;
+  /** Instrumentations captured from the call that started this runtime. */
+  instrumentations?: readonly Instrumentation[];
 }
 
 export interface ObserveHandle {

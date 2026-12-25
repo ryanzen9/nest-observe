@@ -1,11 +1,15 @@
 import { context, trace } from '@opentelemetry/api';
 import { ConsoleLogger, Logger } from '@nestjs/common';
-import { NodeTracerProvider } from '@opentelemetry/sdk-trace-node';
+import { AsyncLocalStorageContextManager } from '@opentelemetry/context-async-hooks';
+import { TracerProvider } from '@opentelemetry/sdk-trace';
 import { afterAll, beforeAll, describe, expect, it, vi } from 'vitest';
 import { NestLoggerInstrumentation, type StructuredLogRecord } from '../src/logs';
 
-const provider = new NodeTracerProvider();
-beforeAll(() => provider.register());
+const provider = new TracerProvider();
+beforeAll(() => {
+  context.setGlobalContextManager(new AsyncLocalStorageContextManager().enable());
+  trace.setGlobalTracerProvider(provider);
+});
 afterAll(() => provider.shutdown());
 
 describe('NestLoggerInstrumentation', () => {

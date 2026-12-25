@@ -5,8 +5,8 @@
   "description": "NestJS example exporting logs, metrics and traces to OpenObserve",
   "scripts": {
     "build": "tsc -p tsconfig.build.json",
-    "start": "node dist/main.js",
-    "start:dev": "tsx watch --env-file=.env src/main.ts",
+    "start": "node --import ./register.mjs dist/main.js",
+    "start:dev": "NODE_OPTIONS='--import ./register.mjs' tsx watch --env-file=.env src/main.ts",
     "test": "vitest run",
     "typecheck": "tsc --noEmit",
     "check": "pnpm typecheck && pnpm test && pnpm build"
@@ -31,6 +31,6 @@
     "vitest": "^4.1.11"
   },
   "engines": {
-    "node": ">=20"
+    "node": ">=22.15.0"
   }
 }

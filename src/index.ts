@@ -3,7 +3,6 @@ export * from './decorators';
 export * from './logs';
 export * from './instrumentation';
 export * from './metrics';
-export * from './nest';
 export * from './resource';
 export * from './security';
 export * from './sdk';
