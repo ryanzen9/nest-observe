@@ -89,11 +89,21 @@ import { NestFactory } from '@nestjs/core';
 import { AppModule } from './app.module';
 ```
 
-根模块只保留可选的关闭钩子模块（不接受配置，也不会初始化 SDK；只在 Nest 应用关闭时 flush/shutdown）：
+应用关闭时显式调用 `observe()` 返回 handle 的 `shutdown()` 来 flush 并停止 SDK（示例见 [`src/main.ts`](./src/main.ts) 的 `SIGTERM`/`SIGINT` 处理）：
+
+```ts
+import { telemetry } from './observability';
+
+const shutdown = async () => {
+  await app.close();
+  await telemetry.shutdown();
+};
+```
+
+根模块保持普通的 Nest 模块即可，不需要引入任何 nest-observe 的 Module：
 
 ```ts
 @Module({
-  imports: [ObserveModule.forRoot()],
   controllers: [AppController],
   providers: [OrdersService],
 })

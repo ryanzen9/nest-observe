@@ -27,7 +27,7 @@ import {
   observe,
 } from '@ryanzeng/nest-observe';
 
-observe({
+export const telemetry = observe({
   serviceName: 'mall-app',
   serviceVersion: '1.0.0',
   environment: 'production',
@@ -175,21 +175,23 @@ OTel instrumentation 通过 hook Node 模块加载器工作：目标模块第一
 - `enabled: false` 或 `OBSERVE_ENABLED=false` 时返回 `started: false` 的 inactive handle，不会注册任何 instrumentation。
 - 初始化失败默认 fail-open，返回 inactive handle 并写入脱敏诊断；`failFast: true` 时抛出同步初始化错误。
 
-## 可选的 Nest 生命周期模块
+## 优雅关闭
 
-`ObserveModule.forRoot()` 不接受任何配置，也**不会初始化 SDK 或注册任何 instrumentation**。它只负责在 Nest 应用关闭时对已经由 `observe()` 启动的 runtime 执行 `shutdown()`：
+`observe()` 返回的 handle 提供 `forceFlush()` 与 `shutdown()`；SDK 不包含任何 Nest 模块或隐式生命周期钩子。在应用关闭或收到终止信号时显式关闭，flush 并停止定时器 / 导出器：
 
 ```ts
-import { Module } from '@nestjs/common';
-import { ObserveModule } from '@ryanzeng/nest-observe';
+import { telemetry } from './observability';
 
-@Module({
-  imports: [ObserveModule.forRoot()],
-})
-export class AppModule {}
+const app = await NestFactory.create(AppModule);
+await app.listen(3000);
+
+const shutdown = async () => {
+  await app.close();
+  await telemetry.shutdown();
+};
+process.once('SIGTERM', () => { void shutdown(); });
+process.once('SIGINT', () => { void shutdown(); });
 ```
-
-不使用它时，自行在合适的关闭钩子里调用 `telemetry.shutdown()` 即可。
 
 ## 装饰器
 
@@ -381,7 +383,7 @@ host.name
 ## 从 0.1.x 升级（0.2.0 破坏性变更）
 
 - 移除副作用入口 `@ryanzeng/nest-observe/register`：改为在 `src/observability.ts` 中显式调用 `observe()`，并在 `main.ts` 第一条 import 引入。
-- `ObserveModule.forRoot(options)` → `observe(options)` 负责初始化；`ObserveModule.forRoot()` 现在不接受参数，只做应用关闭时的 `shutdown()`。
+- 彻底移除 `ObserveModule`（`forRoot`）：初始化只通过 `observe()`；应用关闭时调用 `observe()` 返回 handle 的 `shutdown()`（或 `getObserveRuntime()?.shutdown()`），不再提供自动的 Nest 生命周期集成。
 - 移除 `observe()` 中的 `providerTracing`、`controllerTracing`、`allowedHeaders` 选项：`allowedHeaders` 移入 `ObserveHttpInstrumentation({ allowedHeaders })`；Provider 方法级 span 与 `nestjs.method.*` 指标随自定义 Nest 适配一起移除。
 - 不再自动注册 HTTP/Nest instrumentation：显式传入 `new ObserveHttpInstrumentation()` 与 `new ObserveNestInstrumentation()`。
 - 移除 `ObserveHandle.addInstrumentations()` 与"后续 `observe()` 追加插桩"：只有第一次 `observe()` 调用会注册 `instrumentations`。
