@@ -6,7 +6,7 @@ import {
   InMemoryMetricExporter,
   PeriodicExportingMetricReader,
 } from "@opentelemetry/sdk-metrics";
-import { InMemorySpanExporter } from "@opentelemetry/sdk-trace-base";
+import { InMemorySpanExporter } from "@opentelemetry/sdk-trace";
 import { afterAll, describe, expect, it, vi } from "vitest";
 import { Trace } from "../src/decorators";
 import { SDK_NAME, SDK_VERSION } from "../src/resource";

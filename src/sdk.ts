@@ -1,22 +1,40 @@
+import { context, metrics, propagation, trace } from '@opentelemetry/api';
 import { logs } from '@opentelemetry/api-logs';
-import { metrics, trace } from '@opentelemetry/api';
+import { AsyncLocalStorageContextManager } from '@opentelemetry/context-async-hooks';
+import {
+  CompositePropagator,
+  W3CBaggagePropagator,
+  W3CTraceContextPropagator,
+} from '@opentelemetry/core';
 import { OTLPLogExporter } from '@opentelemetry/exporter-logs-otlp-proto';
 import { OTLPMetricExporter } from '@opentelemetry/exporter-metrics-otlp-proto';
 import { OTLPTraceExporter } from '@opentelemetry/exporter-trace-otlp-proto';
 import { registerInstrumentations, type Instrumentation } from '@opentelemetry/instrumentation';
-import { HttpInstrumentation } from '@opentelemetry/instrumentation-http';
-import { BatchLogRecordProcessor, LoggerProvider, type LogRecordExporter } from '@opentelemetry/sdk-logs';
-import { AggregationType, MeterProvider, PeriodicExportingMetricReader, type MetricReader } from '@opentelemetry/sdk-metrics';
-import { AlwaysOffSampler, BatchSpanProcessor, ParentBasedSampler, TraceIdRatioBasedSampler, type SpanExporter, type SpanProcessor } from '@opentelemetry/sdk-trace-base';
-import { NodeTracerProvider } from '@opentelemetry/sdk-trace-node';
+import {
+  BatchLogRecordProcessor,
+  LoggerProvider,
+  type LogRecordExporter,
+} from '@opentelemetry/sdk-logs';
+import {
+  MeterProvider,
+  PeriodicExportingMetricReader,
+  type MetricReader,
+} from '@opentelemetry/sdk-metrics';
+import {
+  AlwaysOffSampler,
+  BatchSpanProcessor,
+  ParentBasedSampler,
+  TraceIdRatioBasedSampler,
+  TracerProvider,
+  type SpanExporter,
+  type SpanProcessor,
+} from '@opentelemetry/sdk-trace';
 import { resolveObserveConfig } from './config';
 import { ObserveDiagnostics, toError, withExporterDiagnostics } from './diagnostics';
 import { ProcessExceptionCapture } from './exceptions/process-exception-capture';
-import { CompatibleNestInstrumentation } from './instrumentation';
 import { NestLoggerInstrumentation, OpenTelemetryLogEmitter } from './logs';
-import { HttpRequestMetrics, RuntimeMetrics } from './metrics';
+import { RuntimeMetrics } from './metrics';
 import { createObserveResource, SDK_NAME, SDK_VERSION } from './resource';
-import { isSensitiveKey } from './security/redaction';
 import { SpanRedactionProcessor } from './security/span-redaction-processor';
 import type {
   ObserveErrorEvent,
@@ -28,10 +46,9 @@ import type {
 } from './types';
 
 export interface ObserveRuntime extends ObserveHandle {
-  readonly tracerProvider: NodeTracerProvider | undefined;
+  readonly tracerProvider: TracerProvider | undefined;
   readonly meterProvider: MeterProvider | undefined;
   readonly loggerProvider: LoggerProvider | undefined;
-  readonly httpRequestMetrics: HttpRequestMetrics | undefined;
 }
 
 class InactiveObserveHandle implements ObserveRuntime {
@@ -39,7 +56,6 @@ class InactiveObserveHandle implements ObserveRuntime {
   readonly tracerProvider = undefined;
   readonly meterProvider = undefined;
   readonly loggerProvider = undefined;
-  readonly httpRequestMetrics = undefined;
   constructor(
     readonly config: Readonly<ResolvedObserveConfig>,
     private readonly diagnostics: ObserveDiagnostics,
@@ -48,7 +64,6 @@ class InactiveObserveHandle implements ObserveRuntime {
   get lastError(): ObserveErrorEvent | undefined { return this.diagnostics.lastError; }
   forceFlush(): Promise<void> { return Promise.resolve(); }
   shutdown(): Promise<void> { return Promise.resolve(); }
-  addInstrumentations(_instrumentations: readonly Instrumentation[]): void {}
 }
 
 class ActiveObserveHandle implements ObserveRuntime {
@@ -57,10 +72,9 @@ class ActiveObserveHandle implements ObserveRuntime {
 
   constructor(
     readonly config: Readonly<ResolvedObserveConfig>,
-    readonly tracerProvider: NodeTracerProvider | undefined,
+    readonly tracerProvider: TracerProvider | undefined,
     readonly meterProvider: MeterProvider | undefined,
     readonly loggerProvider: LoggerProvider | undefined,
-    readonly httpRequestMetrics: HttpRequestMetrics | undefined,
     private readonly runtimeMetrics: RuntimeMetrics | undefined,
     private readonly loggerInstrumentation: NestLoggerInstrumentation | undefined,
     private readonly exceptionCapture: ProcessExceptionCapture,
@@ -70,14 +84,6 @@ class ActiveObserveHandle implements ObserveRuntime {
 
   get status(): ObserveStatus { return this.diagnostics.status; }
   get lastError(): ObserveErrorEvent | undefined { return this.diagnostics.lastError; }
-
-  addInstrumentations(next: readonly Instrumentation[]): void {
-    if (this.stopped || next.length === 0) return;
-    const added = uniqueNewInstrumentations(this.instrumentations, next);
-    if (added.length === 0) return;
-    registerObserveInstrumentations(added, this.tracerProvider, this.meterProvider, this.loggerProvider);
-    this.instrumentations.push(...added);
-  }
 
   async forceFlush(): Promise<void> {
     await this.runSafely('forceFlush', [
@@ -138,6 +144,15 @@ function exporterConfig(url: string | undefined, config: ResolvedObserveConfig) 
   };
 }
 
+function setupGlobalTraceApi(provider: TracerProvider): void {
+  trace.setGlobalTracerProvider(provider);
+  const contextManager = new AsyncLocalStorageContextManager();
+  if (context.setGlobalContextManager(contextManager)) contextManager.enable();
+  propagation.setGlobalPropagator(new CompositePropagator({
+    propagators: [new W3CTraceContextPropagator(), new W3CBaggagePropagator()],
+  }));
+}
+
 function createTraceProvider(
   config: ResolvedObserveConfig,
   resource: ReturnType<typeof createObserveResource>,
@@ -148,17 +163,18 @@ function createTraceProvider(
   if (config.traces) {
     const exporter = config.exporters?.span
       ?? new OTLPTraceExporter(exporterConfig(config.endpoints.traces, config));
-    spanProcessors.push(new BatchSpanProcessor(withExporterDiagnostics(
-      exporter,
-      'traces',
-      diagnostics,
-    ) as SpanExporter, {
+    spanProcessors.push(new BatchSpanProcessor({
+      exporter: withExporterDiagnostics(
+        exporter,
+        'traces',
+        diagnostics,
+      ) as SpanExporter,
       exportTimeoutMillis: config.exportTimeoutMillis,
       maxQueueSize: 2_048,
       maxExportBatchSize: 512,
     }));
   }
-  const provider = new NodeTracerProvider({
+  const provider = new TracerProvider({
     resource,
     sampler: config.traces
       ? new ParentBasedSampler({ root: new TraceIdRatioBasedSampler(config.sampling) })
@@ -166,7 +182,7 @@ function createTraceProvider(
     spanProcessors,
     spanLimits: { attributeCountLimit: 64, eventCountLimit: 64, linkCountLimit: 16 },
   });
-  provider.register();
+  setupGlobalTraceApi(provider);
   return provider;
 }
 
@@ -194,11 +210,6 @@ function createMeterProvider(
   const provider = new MeterProvider({
     resource,
     readers: [reader],
-    views: [{
-      instrumentName: 'http.server.request.duration',
-      meterName: '@opentelemetry/instrumentation-http',
-      aggregation: { type: AggregationType.DROP },
-    }],
   });
   metrics.setGlobalMeterProvider(provider);
   return provider;
@@ -225,29 +236,26 @@ function createLoggerProvider(
   return provider;
 }
 
-function uniqueNewInstrumentations(
-  existing: readonly Instrumentation[],
-  next: readonly Instrumentation[],
-): Instrumentation[] {
-  const seen = new Set<Instrumentation>(existing);
-  const added: Instrumentation[] = [];
-  for (const instrumentation of next) {
+function uniqueInstrumentations(instrumentations: readonly Instrumentation[]): Instrumentation[] {
+  const seen = new Set<Instrumentation>();
+  const unique: Instrumentation[] = [];
+  for (const instrumentation of instrumentations) {
     if (seen.has(instrumentation)) continue;
     seen.add(instrumentation);
-    added.push(instrumentation);
+    unique.push(instrumentation);
   }
-  return added;
+  return unique;
 }
 
 function registerObserveInstrumentations(
-  instrumentations: Instrumentation[],
-  tracerProvider: NodeTracerProvider | undefined,
+  instrumentations: readonly Instrumentation[],
+  tracerProvider: TracerProvider | undefined,
   meterProvider: MeterProvider | undefined,
   loggerProvider: LoggerProvider | undefined,
 ): void {
   if (instrumentations.length === 0) return;
   registerInstrumentations({
-    instrumentations,
+    instrumentations: [...instrumentations],
     ...(tracerProvider ? { tracerProvider } : {}),
     ...(meterProvider ? { meterProvider } : {}),
     ...(loggerProvider ? { loggerProvider } : {}),
@@ -255,28 +263,24 @@ function registerObserveInstrumentations(
 }
 
 export function observe(options: ObserveOptions = {}): ObserveRuntime {
-  if (activeRuntime?.started) {
-    if (options.instrumentations?.length) activeRuntime.addInstrumentations(options.instrumentations);
-    return activeRuntime;
-  }
+  if (activeRuntime?.started) return activeRuntime;
   const config = resolveObserveConfig(options);
   const diagnostics = new ObserveDiagnostics(config.diagnosticLogging, options.onError);
   if (!config.enabled) {
     diagnostics.inactive();
     return new InactiveObserveHandle(config, diagnostics);
   }
-  let tracerProvider: NodeTracerProvider | undefined;
+  let tracerProvider: TracerProvider | undefined;
   let meterProvider: MeterProvider | undefined;
   let loggerProvider: LoggerProvider | undefined;
   let runtimeMetrics: RuntimeMetrics | undefined;
   let loggerInstrumentation: NestLoggerInstrumentation | undefined;
   let exceptionCapture: ProcessExceptionCapture | undefined;
-  const instrumentations: Instrumentation[] = [];
+  const instrumentations = uniqueInstrumentations(config.instrumentations ?? []);
   try {
     const resource = createObserveResource(config);
     meterProvider = createMeterProvider(config, resource, diagnostics);
     const meter = meterProvider?.getMeter(SDK_NAME, SDK_VERSION);
-    const httpRequestMetrics = meter ? new HttpRequestMetrics(meter, config.serviceName) : undefined;
     tracerProvider = createTraceProvider(config, resource, diagnostics);
     loggerProvider = createLoggerProvider(config, resource, diagnostics);
     runtimeMetrics = meter ? new RuntimeMetrics(meter) : undefined;
@@ -297,40 +301,12 @@ export function observe(options: ObserveOptions = {}): ObserveRuntime {
     exceptionCapture = new ProcessExceptionCapture(logEmitter);
     exceptionCapture.start();
 
-    if (config.traces || config.metrics) {
-      const safeHeaders = config.allowedHeaders.filter((header) => !isSensitiveKey(header));
-      instrumentations.push(new HttpInstrumentation({
-        requireParentforOutgoingSpans: false,
-        headersToSpanAttributes: {
-          client: { requestHeaders: safeHeaders, responseHeaders: safeHeaders },
-          server: { requestHeaders: safeHeaders, responseHeaders: safeHeaders },
-        },
-        redactedQueryParams: [
-          'sig', 'Signature', 'AWSAccessKeyId', 'X-Goog-Signature',
-          'password', 'passwd', 'token', 'access_token', 'api_key', 'secret',
-        ],
-        ...(httpRequestMetrics ? {
-          requestHook: (_span, request) => {
-            if (!('getHeader' in request)) httpRequestMetrics.start(request as never);
-          },
-          applyCustomAttributesOnSpan: (_span, request, response) => {
-            if ('setHeader' in response) httpRequestMetrics.record(request as never, response as never);
-          },
-        } : {}),
-      }));
-      instrumentations.push(new CompatibleNestInstrumentation({
-        providerTracing: config.providerTracing,
-        controllerTracing: config.controllerTracing,
-      }));
-    }
-    instrumentations.push(...uniqueNewInstrumentations(instrumentations, config.instrumentations ?? []));
     registerObserveInstrumentations(instrumentations, tracerProvider, meterProvider, loggerProvider);
     const runtime = new ActiveObserveHandle(
       config,
       tracerProvider,
       meterProvider,
       loggerProvider,
-      httpRequestMetrics,
       runtimeMetrics,
       loggerInstrumentation,
       exceptionCapture,

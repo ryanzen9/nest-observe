@@ -29,7 +29,6 @@ describe('resolveObserveConfig', () => {
       serviceName: 'explicit',
       sampling: 0.25,
       traces: false,
-      allowedHeaders: ['x-correlation-id'],
     }, {
       OTEL_SERVICE_NAME: 'environment',
       OTEL_TRACES_SAMPLER_ARG: 'not-a-number',
@@ -42,7 +41,6 @@ describe('resolveObserveConfig', () => {
     expect(config.traces).toBe(false);
     expect(config.enabled).toBe(true);
     expect(config.environment).toBe('production');
-    expect(config.allowedHeaders).toContain('x-correlation-id');
     expect(config.instanceId).toBeTruthy();
   });
 

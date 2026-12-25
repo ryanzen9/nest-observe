@@ -3,8 +3,6 @@ import type { ObserveOptions, ResolvedObserveConfig } from './types';
 
 type Environment = Record<string, string | undefined>;
 
-const DEFAULT_ALLOWED_HEADERS = ['accept', 'content-type', 'user-agent', 'x-request-id', 'traceparent'];
-
 function booleanValue(value: boolean | string | undefined, fallback: boolean): boolean {
   if (typeof value === 'boolean') return value;
   if (value?.toLowerCase() === 'true') return true;
@@ -69,10 +67,6 @@ export function resolveObserveConfig(
   const sampling = options.sampling === undefined
     ? environmentSampling(env)
     : samplingValue(options.sampling);
-  const allowedHeaders = Array.from(new Set([
-    ...DEFAULT_ALLOWED_HEADERS,
-    ...(options.allowedHeaders ?? []),
-  ].map((header) => header.toLowerCase().trim()).filter(Boolean)));
 
   const result: ResolvedObserveConfig = {
     enabled: booleanValue(options.enabled ?? env.OBSERVE_ENABLED, true),
@@ -97,10 +91,7 @@ export function resolveObserveConfig(
     traces: booleanValue(options.traces, true),
     logs: booleanValue(options.logs, true),
     metrics: booleanValue(options.metrics, true),
-    providerTracing: booleanValue(options.providerTracing, true),
-    controllerTracing: booleanValue(options.controllerTracing, true),
     sampling,
-    allowedHeaders,
     exportTimeoutMillis: positiveInteger(options.exportTimeoutMillis ?? env.OTEL_EXPORTER_OTLP_TIMEOUT, 10_000),
     metricExportIntervalMillis: positiveInteger(options.metricExportIntervalMillis ?? env.OTEL_METRIC_EXPORT_INTERVAL, 60_000),
     resourceAttributes,

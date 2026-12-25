@@ -1,17 +1,55 @@
 ![header](https://capsule-render.vercel.app/api?type=waving&color=gradient&height=220&section=header&text=nest-observe&fontSize=48&fontColor=ffffff&animation=fadeIn)
 
-面向 NestJS 的零配置、Vendor Neutral Observability SDK。基于 OpenTelemetry，通过标准 OTLP 同时发送 Traces、Metrics 和 Logs，可连接 OpenObserve、Grafana、Jaeger、Datadog、Elastic 等兼容后端。
+面向 NestJS 的 Vendor Neutral Observability SDK。基于 OpenTelemetry，通过标准 OTLP 同时发送 Traces、Metrics 和 Logs，可连接 OpenObserve、Grafana、Jaeger、Datadog、Elastic 等兼容后端。
+
+## 设计原则
+
+- **显式初始化**：调用一次 `observe()` 完成 SDK 生命周期初始化（provider、exporter、日志桥接、运行时指标等）。
+- **插桩全部由配置决定**：`observe()` 不会静默注册任何 HTTP / Nest / 第三方 instrumentation。只有传给 `instrumentations` 的实例才会被注册。
+- **内置封装 + 第三方直通**：SDK 导出封装好安全默认值的 `ObserveHttpInstrumentation`、`ObserveNestInstrumentation` 供快速配置；同时 `instrumentations` 接受任何符合 OpenTelemetry `Instrumentation` 规范的第三方包实例。
+- **配置清晰可见**：没有副作用入口文件（已移除 `@ryanzeng/nest-observe/register`），也没有隐式初始化模块。
 
 ## 快速开始
+
+要求 Node.js >= 22.15.0，支持 NestJS 10、11、12（Nest 12 需 >= 12.0.1）。
 
 ```bash
 pnpm add @ryanzeng/nest-observe
 ```
 
-把注册入口放在应用入口的第一条 import（必须早于 `@nestjs/core` 和业务模块）：
+创建显式初始化文件，把 SDK 配置和要启用的 instrumentation 都写清楚：
 
 ```ts
-import '@ryanzeng/nest-observe/register';
+// src/observability.ts
+import {
+  ObserveHttpInstrumentation,
+  ObserveNestInstrumentation,
+  observe,
+} from '@ryanzeng/nest-observe';
+
+observe({
+  serviceName: 'mall-app',
+  serviceVersion: '1.0.0',
+  environment: 'production',
+  endpoint: 'https://observe.example.com',
+  headers: { Authorization: 'Basic xxx' },
+
+  traces: true,
+  metrics: true,
+  logs: true,
+
+  instrumentations: [
+    new ObserveHttpInstrumentation({ allowedHeaders: ['x-correlation-id'] }),
+    new ObserveNestInstrumentation(),
+  ],
+});
+```
+
+在应用入口的**第一条 import** 加载它（必须早于 `@nestjs/core` 和业务模块）：
+
+```ts
+// src/main.ts
+import './observability';
 import { NestFactory } from '@nestjs/core';
 import { AppModule } from './app.module';
 
@@ -23,28 +61,123 @@ async function bootstrap() {
 void bootstrap();
 ```
 
-设置标准 OpenTelemetry 环境变量：
+### NestJS 12 / ESM 应用的加载器
 
-```env
-OTEL_SERVICE_NAME=mall-app
-OTEL_SERVICE_VERSION=1.0.0
-OTEL_EXPORTER_OTLP_ENDPOINT=https://observe.example.com
-OTEL_EXPORTER_OTLP_HEADERS=Authorization=Basic%20xxx
-OTEL_RESOURCE_ATTRIBUTES=git.commit.sha=abc123
-OBSERVE_ENVIRONMENT=production
+NestJS 12 以 ESM 包发布，OpenTelemetry 需要先注册 ESM loader hook（即使应用本身是 CommonJS）。创建 `register.mjs`：
+
+```js
+import { register } from 'node:module';
+
+register('@opentelemetry/instrumentation/hook.mjs', import.meta.url);
 ```
 
-通用 endpoint 会自动派生 `/v1/traces`、`/v1/metrics` 和 `/v1/logs`。也可使用标准的 `OTEL_EXPORTER_OTLP_TRACES_ENDPOINT`、`OTEL_EXPORTER_OTLP_METRICS_ENDPOINT`、`OTEL_EXPORTER_OTLP_LOGS_ENDPOINT` 分别覆盖。
+使用 `--import` 预加载后启动（NestJS 10/11 的 CommonJS 应用不需要这一步；使用 ESM 的应用同样需要）：
 
-初始化或 exporter 配置失败时，SDK 默认保持 fail-open，不会阻止业务应用启动；同时会把脱敏、限频后的诊断信息写入 `stderr`，避免观测链路静默失效。
+```bash
+node --import ./register.mjs dist/main.js
+```
 
-## OpenObserve 完整示例
+> 预加载文件（对应 `src/observability.ts`）必须在 `@nestjs/core`、`http`、`pg`、`ioredis` 等模块被 import / require 之前执行，否则这些模块不会被打点。`observe()` 必须在首次调用时就拿到全部 `instrumentations`。
 
-仓库内的 [`example`](./example) 是一个可直接运行的 NestJS 应用，包含本地 OpenObserve Docker Compose、环境变量模板、成功/异常接口和 E2E 测试。完整步骤见 [`example/README.md`](./example/README.md)。
+## 内置封装的 Instrumentation
 
-## Nest Module
+两者都是对官方 OpenTelemetry instrumentation 的薄封装，**不会被隐式启用**，需要显式传入 `observe({ instrumentations: [...] })`。
 
-`register` 已能在加载阶段自动挂载 HTTP、Nest Controller、Provider 和 Logger instrumentation。也可以导入全局 Module；它为较晚初始化或测试场景提供 Discovery fallback，并在 Nest 关闭时 flush/shutdown：
+### `ObserveHttpInstrumentation`
+
+封装官方 `@opentelemetry/instrumentation-http` 的 `HttpInstrumentation`，附带 SDK 的安全默认值：
+
+```ts
+import { ObserveHttpInstrumentation } from '@ryanzeng/nest-observe';
+
+new ObserveHttpInstrumentation({
+  // 追加采集的 header（与默认白名单合并、转小写、自动剔除敏感 header）
+  allowedHeaders: ['x-correlation-id'],
+});
+```
+
+默认行为：
+
+| 配置 | 默认值 |
+|---|---|
+| `headersToSpanAttributes` | 只采集白名单 header（默认 `accept`、`content-type`、`user-agent`、`x-request-id`、`traceparent`）且过滤 `authorization`、`cookie`、`token`、`password` 等敏感项 |
+| `redactedQueryParams` / `redactedQueryParamsServer` | 客户端与服务端 span 都会脱敏：`sig`、`Signature`、`AWSAccessKeyId`、`X-Goog-Signature`、`X-Amz-Signature`、`X-Amz-Credential`、`X-Amz-Security-Token`、`password`、`passwd`、`token`、`access_token`、`api_key`、`secret` |
+| `requireParentforOutgoingSpans` | `false`（没有父 span 时也生成 outgoing span） |
+| HTTP 指标 | `metrics: true` 时由官方 `HttpInstrumentation` 自动产出 `http.server.request.duration`、`http.client.request.duration` |
+
+构造参数继承官方 `HttpInstrumentationConfig`，你显式传入的 `headersToSpanAttributes`、`redactedQueryParams` 等会覆盖对应默认值。如果不需要 SDK 的默认脱敏/白名单，也可以直接使用官方原始类：
+
+```ts
+import { HttpInstrumentation } from '@opentelemetry/instrumentation-http';
+
+observe({ instrumentations: [new HttpInstrumentation()] });
+```
+
+### `ObserveNestInstrumentation`
+
+封装官方 [`@opentelemetry/instrumentation-nestjs-core`](https://www.npmjs.com/package/@opentelemetry/instrumentation-nestjs-core)（`^0.74.0`）的 `NestInstrumentation`，支持 `@nestjs/core >=4.0.0 <12` 与 `>=12.0.1 <13`，不再包含任何 SDK 自定义的 Nest 补丁。
+
+```ts
+import { ObserveNestInstrumentation } from '@ryanzeng/nest-observe';
+
+new ObserveNestInstrumentation();
+```
+
+产出的 span（与官方实现一致）：
+
+| Span 名称 | `nestjs.type` | 说明 |
+|---|---|---|
+| `Create Nest App` | `app_creation` | `NestFactory(Static).create` 启动过程 |
+| `<ControllerName>.<method>` | `request_context` | 请求上下文，带 `http.route`、`http.request.method` 等属性 |
+| `<method>` | `handler` | Controller handler 的具体执行 |
+
+> 官方 NestJS instrumentation 只 hook `@nestjs/core/nest-factory.js` 与 `router-execution-context.js`，**不采集** Provider 方法级 span，也不产出 `nestjs.method.*` 指标。这正是"统一使用官方实现"后的行为。
+
+## 第三方 Instrumentation
+
+`observe({ instrumentations })` 接受任意 `@opentelemetry/instrumentation` 的 `Instrumentation` 实例，不需要二次封装：
+
+```bash
+pnpm add @opentelemetry/instrumentation-pg @opentelemetry/instrumentation-ioredis
+```
+
+```ts
+import { PgInstrumentation } from '@opentelemetry/instrumentation-pg';
+import { IORedisInstrumentation } from '@opentelemetry/instrumentation-ioredis';
+import {
+  ObserveHttpInstrumentation,
+  ObserveNestInstrumentation,
+  observe,
+} from '@ryanzeng/nest-observe';
+
+observe({
+  instrumentations: [
+    new ObserveHttpInstrumentation(),
+    new ObserveNestInstrumentation(),
+    new PgInstrumentation(),
+    new IORedisInstrumentation(),
+  ],
+});
+```
+
+- SDK 只会注册你传入的实例；这些包不会成为 `@ryanzeng/nest-observe` 的依赖，按需自行安装即可。
+- 同一实例重复传入会按对象身份去重；`shutdown()` 时会逐一 `disable()` 所有已注册的 instrumentation（由官方 `registerInstrumentations` 统一管理）。
+- 它们在注册时拿到 SDK 当前的 tracer / meter / logger provider，因此会进入同一条 OTLP 管道，不要创建第二个 `NodeTracerProvider`。
+- 常见的日志类插桩（`@opentelemetry/instrumentation-pino`、`-winston`）同样直接传入即可，见"自动采集内容 → Logs"。
+
+### 只会 patch 注册之后加载的模块
+
+OTel instrumentation 通过 hook Node 模块加载器工作：目标模块第一次被 require / import 时替换它的导出；模块一旦进入缓存，注册就不会再触发。因此请把 `observe({ instrumentations })` 放在最早执行的入口文件（`main.ts` 第一条 import，或用 `--require` / `--import` 预加载），早于 `@nestjs/core` 和业务模块。
+
+## observe() 的注册语义
+
+- `observe()` 是进程单例：**只有第一次调用会初始化 SDK 并注册 instrumentation**，后续调用直接返回正在运行的 runtime，传入的配置与 `instrumentations` 都会被忽略。
+- `enabled: false` 或 `OBSERVE_ENABLED=false` 时返回 `started: false` 的 inactive handle，不会注册任何 instrumentation。
+- 初始化失败默认 fail-open，返回 inactive handle 并写入脱敏诊断；`failFast: true` 时抛出同步初始化错误。
+
+## 可选的 Nest 生命周期模块
+
+`ObserveModule.forRoot()` 不接受任何配置，也**不会初始化 SDK 或注册任何 instrumentation**。它只负责在 Nest 应用关闭时对已经由 `observe()` 启动的 runtime 执行 `shutdown()`：
 
 ```ts
 import { Module } from '@nestjs/common';
@@ -56,93 +189,7 @@ import { ObserveModule } from '@ryanzeng/nest-observe';
 export class AppModule {}
 ```
 
-Module-only 模式还会注册一个全局 Nest interceptor，补采因 HTTP 模块已经加载而无法挂载底层 hook 的已匹配 Controller 请求指标。它与早期 HTTP instrumentation 共享请求状态，不会重复计数。
-
-## 可选 Instrumentation
-
-核心包不内置 pg、ioredis、Redis、Prisma 或其他数据库客户端 instrumentation，这些包也不会成为 `@ryanzeng/nest-observe` 的依赖。应用只安装自己实际使用的适配包，再通过 `instrumentations` 交给 `observe()` 或 `ObserveModule.forRoot()`。类型是 `@opentelemetry/instrumentation` 的 `Instrumentation[]`。
-
-```bash
-# node-postgres
-pnpm add @opentelemetry/instrumentation-pg
-
-# ioredis
-pnpm add @opentelemetry/instrumentation-ioredis
-
-# node-redis
-pnpm add @opentelemetry/instrumentation-redis
-
-# Prisma
-pnpm add @prisma/instrumentation
-
-# Pino / Winston（日志类，见"自动采集内容 → Logs"）
-pnpm add @opentelemetry/instrumentation-pino
-pnpm add @opentelemetry/instrumentation-winston
-```
-
-`traces` 或 `metrics` 开启时，这些 instrumentation 会和内置的 HTTP、Nest instrumentation 放进同一次 `registerInstrumentations`，并传入当时已经创建的 tracer、meter、logger provider。`shutdown()` 时一并 `disable()`。同一实例重复传入只会注册一次。即使 `traces: false` 且 `metrics: false`（此时会跳过内置 HTTP / Nest instrumentation），传入的 instrumentation 仍会注册。不需要再手动调用 `registerInstrumentations`，也不要创建第二个 `NodeTracerProvider` 或第二套 OTLP exporter。
-
-### 通过 observe({ instrumentations }) 注册
-
-要在 `pg` / `ioredis` 被加载之前完成 patch，请在入口最早处调用 `observe()`，或把下面的文件放在 `@nestjs/core` 和业务模块之前导入：
-
-```ts
-// src/observability.ts
-import { PgInstrumentation } from '@opentelemetry/instrumentation-pg';
-import { IORedisInstrumentation } from '@opentelemetry/instrumentation-ioredis';
-import { observe } from '@ryanzeng/nest-observe';
-
-observe({
-  instrumentations: [
-    new PgInstrumentation(),
-    new IORedisInstrumentation(),
-  ],
-});
-```
-
-```ts
-// src/main.ts
-import './observability';
-import { NestFactory } from '@nestjs/core';
-import { AppModule } from './app.module';
-```
-
-如果应用使用的是 `redis` 包而不是 `ioredis`，把对应项换成 `@opentelemetry/instrumentation-redis` 的 `RedisInstrumentation`。
-
-### 通过 ObserveModule.forRoot({ instrumentations }) 注册
-
-```ts
-import { Module } from '@nestjs/common';
-import { PgInstrumentation } from '@opentelemetry/instrumentation-pg';
-import { IORedisInstrumentation } from '@opentelemetry/instrumentation-ioredis';
-import { ObserveModule } from '@ryanzeng/nest-observe';
-
-@Module({
-  imports: [
-    ObserveModule.forRoot({
-      instrumentations: [
-        new PgInstrumentation(),
-        new IORedisInstrumentation(),
-      ],
-    }),
-  ],
-})
-export class AppModule {}
-```
-
-### 只会 patch 注册之后加载的模块
-
-这些 instrumentation 只会 patch 注册之后才 require / import 的模块。OTel 通过 hook Node 的模块加载器工作：目标模块（如 `pg`、`ioredis`）第一次被加载时，hook 替换它的导出；模块一旦进入 `require.cache`，加载流程不会再走一遍，hook 也不会再触发。ESM 命名空间只读，CJS 下应用已经持有的类引用同样不受事后修改缓存的影响。
-
-因此，要覆盖启动期间就会加载的客户端，请使用 `observe({ instrumentations })`，或一个自定义早入口文件，并在 `@nestjs/core` 与业务模块之前导入。`ObserveModule.forRoot()` 运行在 Nest 模块初始化阶段，客户端往往已经随 AppModule 的依赖图加载过，这时注册可能错过它们。
-
-import 的求值顺序是先处理 imports、再执行模块体：`import { AppModule }` 会把整个依赖图（包括 `PgService` → `pg`）加载完，之后才执行 main.ts 的函数体。Nest 语义层采集（Controller / Provider 方法）不受此限制，那些对象由 DI 在运行时创建。官方对"注册过晚"只给出警告（`_warnOnPreloadedModules`），不会补救，所以放错位置通常不会报错，只是 span 不出现。对于会重排 import 的 bundler，生产环境应使用 Node 的 `--require`（CommonJS）或 `--import`（ESM）预加载编译后的入口文件。
-
-### 单例：后到的 instrumentations 会追加
-
-`observe()` 在进程内只会启动一次。`@ryanzeng/nest-observe/register` 会在 import 时调用无参 `observe()`。之后再次 `observe(options)` 或 `ObserveModule.forRoot(options)` 会返回已经启动的 runtime：`serviceName`、endpoint、`enabled: false` 等配置保持第一次启动的结果，不会被后一次调用覆盖。
-
-后传入的 `instrumentations` 会通过 runtime 的 `addInstrumentations()` 追加到这个正在运行的实例上，按对象实例去重，使用当前的 tracer / meter / logger provider 注册，并在 `shutdown()` 时 `disable()`。因此可以让 `register` 先启动 SDK，再在 `ObserveModule.forRoot({ instrumentations })` 里补上 pg / ioredis。`config.instrumentations` 仍是首次启动时的快照，后追加的实例不会写回该字段。未启动的 handle（`enabled: false`）以及已经 `shutdown()` 的 handle 上调用 `addInstrumentations()` 不会注册任何东西。
+不使用它时，自行在合适的关闭钩子里调用 `telemetry.shutdown()` 即可。
 
 ## 装饰器
 
@@ -169,30 +216,29 @@ export class OrderService {
 }
 ```
 
-`@Trace()` 支持同步函数、Promise 和 RxJS Observable，自动记录耗时、异常、ERROR status，并继承当前 context。`@Trace()` 也可应用在 class 上。
+`@Trace()` 支持同步函数、Promise 和 RxJS Observable，自动记录耗时、异常、ERROR status，并继承当前 context，也可应用在 class 上。`@IgnoreTrace()` 可覆盖 class 级 `@Trace()`。
 
-## 自动采集内容
+## 采集内容
 
-Traces：
+### Traces
 
-- Node HTTP client/server、Nest Controller/handler、Provider method
-- 应用可通过 `instrumentations` 按需组合 pg、ioredis、Redis、Prisma 等标准 OpenTelemetry instrumentation
-- `@Trace()` 自定义 span 和自然 parent/child context
-- Controller/Provider 异常事件、错误状态及 stack trace
+- 完全由 `observe({ instrumentations })` 中传入的 instrumentation 决定：内置封装的 `ObserveHttpInstrumentation` / `ObserveNestInstrumentation`，以及任意第三方 OTel instrumentation（pg、ioredis、Redis、Prisma 等）。
+- `@Trace()` 自定义 span 和自然 parent/child context。
+- 所有 span 在导出前经过 `SpanRedactionProcessor` 兜底脱敏（敏感属性名、敏感文本、request body / db 参数类属性）。
 
-Logs：
+### Logs
 
-- 默认 Nest `Logger` 的 `verbose/debug/log/warn/error/fatal`
-- 遵循 Nest `ConsoleLogger` 的重载解析语义，保留 `error(message, stack?, context?)`、附加消息和结构化参数
-- `Error` 或显式 stack 会映射为 OTLP `exception.type`、`exception.message`、`exception.stacktrace` 属性
-- 尊重 Nest 11+ 的实例级日志级别过滤（`logLevels` / `setLogLevels` / `Logger.overrideLogger`），上传内容与控制台输出一致
-- 对象和数组消息会在脱敏后保持结构化 body；附加的结构化参数会展开为 OTLP attributes，同时保持首个 message 为 body
-- OTLP severity、`nestjs.context`、`trace_id`、`span_id`
-- `service.name`、`service.version`、`deployment.environment.name`
+- 默认 Nest `Logger` 的 `verbose/debug/log/warn/error/fatal` 桥接（`logs: true` 时由 SDK 核心启用）。
+- 遵循 Nest `ConsoleLogger` 的重载解析语义，保留 `error(message, stack?, context?)`、附加消息和结构化参数。
+- `Error` 或显式 stack 会映射为 OTLP `exception.type`、`exception.message`、`exception.stacktrace` 属性。
+- 尊重 Nest 11+ 的实例级日志级别过滤（`logLevels` / `setLogLevels` / `Logger.overrideLogger`），上传内容与控制台输出一致。
+- 对象和数组消息会在脱敏后保持结构化 body；附加的结构化参数会展开为 OTLP attributes，同时保持首个 message 为 body。
+- OTLP severity、`nestjs.context`、`trace_id`、`span_id`。
+- 未捕获异常（`uncaughtExceptionMonitor`）也会被捕获并写入 Logs。
 
 **采集边界**：自动桥接覆盖所有经过 `ConsoleLogger` 的日志（包括默认 `Logger`）。自定义 `LoggerService` 若完全不经过 `ConsoleLogger`（例如直接封装 Pino/Winston），不会被自动采集。两种接入方式：
 
-一是用 `StructuredLogEmitter` 桥接，在自定义 Logger 里显式 emit：
+一是用 `OpenTelemetryLogEmitter` 桥接，在自定义 Logger 里显式 emit：
 
 ```ts
 import { Injectable, LoggerService } from '@nestjs/common';
@@ -214,44 +260,67 @@ export class CustomLogger implements LoggerService {
 }
 ```
 
-二是注册 OTel 官方的 `@opentelemetry/instrumentation-pino` 或 `@opentelemetry/instrumentation-winston`（方式同上方"可选 Instrumentation"），日志会使用 SDK 注册的全局 Logger Provider，进入同一条 OTLP 管道。
+二是注册 OTel 官方的 `@opentelemetry/instrumentation-pino` 或 `@opentelemetry/instrumentation-winston`（放进 `observe({ instrumentations: [...] })`），日志会使用 SDK 注册的全局 Logger Provider，进入同一条 OTLP 管道。
 
-Metrics：
+### Metrics
+
+SDK 核心在 `metrics: true` 时自动采集运行时指标：
 
 - `system.cpu.utilization`、`process.cpu.time`
 - `process.memory.rss`、`nodejs.memory.heap.used`、`nodejs.memory.heap.total`
 - `nodejs.eventloop.delay`、`nodejs.eventloop.utilization`
 - `nodejs.gc.duration`、`process.uptime`
-- `http.server.request.count`、`http.server.request.duration`、`http.server.error.count`
-- `nestjs.method.calls`、`nestjs.method.duration`、`nestjs.method.errors`
 
-HTTP 与 Nest method 指标只使用 route template、method、status、controller/provider/method 等有限维度，避免把 URL id 或请求数据变成高基数标签。
+HTTP 指标由官方 instrumentation 产出（启用 `ObserveHttpInstrumentation` 或官方 `HttpInstrumentation` 且 `metrics: true` 时）：
 
-OpenObserve 会把 OTel metric 名称中的 `.` 转换为 `_`，例如 `process.uptime` 对应 `process_uptime` stream，`http.server.request.count` 对应 `http_server_request_count`。指标使用独立的 Metrics streams，不在 Logs 的 `default` stream 中；首次数据默认最多需要等待 `metricExportIntervalMillis`（默认 60 秒），也可以调用 `forceFlush()` 立即导出。应用关闭时 SDK 会先采集并 flush runtime observable metrics，再移除 callbacks。
+- `http.server.request.duration`、`http.client.request.duration`
+
+> 0.2.0 起移除了 SDK 自研的 `http.server.request.count`、`http.server.error.count` 与 `nestjs.method.*` 指标，统一使用官方实现。
+
+OpenObserve 会把 OTel metric 名称中的 `.` 转换为 `_`，例如 `process.uptime` 对应 `process_uptime` stream，`http.server.request.duration` 对应 `http_server_request_duration`。指标使用独立的 Metrics streams；首次数据默认最多需要等待 `metricExportIntervalMillis`（默认 60 秒），也可以调用 `forceFlush()` 立即导出。应用关闭时 SDK 会先采集并 flush runtime observable metrics，再移除 callbacks。
 
 ## 程序化配置
 
+所有选项都可以在 `observe()` 里显式书写（推荐），也可以继续使用标准环境变量：
+
 ```ts
-import { observe } from '@ryanzeng/nest-observe';
+import {
+  ObserveHttpInstrumentation,
+  ObserveNestInstrumentation,
+  observe,
+} from '@ryanzeng/nest-observe';
 
 const telemetry = observe({
   serviceName: 'mall-app',
   serviceVersion: '1.0.0',
   environment: 'production',
+  endpoint: 'https://observe.example.com',
+  sampling: 0.1,
   traces: true,
   logs: true,
   metrics: true,
-  providerTracing: true,
-  controllerTracing: true,
-  sampling: 0.1,
-  allowedHeaders: ['x-correlation-id'],
+  instrumentations: [
+    new ObserveHttpInstrumentation({ allowedHeaders: ['x-correlation-id'] }),
+    new ObserveNestInstrumentation(),
+  ],
 });
 
 await telemetry.forceFlush();
 await telemetry.shutdown();
 ```
 
-环境变量方式仍是推荐方式。有合理默认值的配置无需填写。pg、ioredis 等自定义 instrumentation 见上文「可选 Instrumentation」。
+支持的标准环境变量包括：
+
+```env
+OTEL_SERVICE_NAME=mall-app
+OTEL_SERVICE_VERSION=1.0.0
+OTEL_EXPORTER_OTLP_ENDPOINT=https://observe.example.com
+OTEL_EXPORTER_OTLP_HEADERS=Authorization=Basic%20xxx
+OTEL_RESOURCE_ATTRIBUTES=git.commit.sha=abc123
+OBSERVE_ENVIRONMENT=production
+```
+
+通用 endpoint 会自动派生 `/v1/traces`、`/v1/metrics` 和 `/v1/logs`；也可使用 `OTEL_EXPORTER_OTLP_TRACES_ENDPOINT`、`OTEL_EXPORTER_OTLP_METRICS_ENDPOINT`、`OTEL_EXPORTER_OTLP_LOGS_ENDPOINT` 分别覆盖。环境变量只影响 SDK 配置，**不会**替你选择 instrumentation —— 插桩始终显式写在 `instrumentations` 数组里。
 
 ### 故障诊断
 
@@ -270,7 +339,7 @@ const telemetry = observe({
 console.log(telemetry.status, telemetry.lastError);
 ```
 
-默认诊断日志直接写入原始 `stderr`，不会经过 Nest Logger，因而不会形成“导出失败日志再次导出”的递归。相同错误在恢复前只报告一次。可以设置 `diagnosticLogging: false` 关闭默认输出，并继续通过 `onError` 接收事件。
+默认诊断日志直接写入原始 `stderr`，不会经过 Nest Logger，因而不会形成"导出失败日志再次导出"的递归。相同错误在恢复前只报告一次。可以设置 `diagnosticLogging: false` 关闭默认输出，并继续通过 `onError` 接收事件。
 
 同步初始化失败默认返回 `started: false`、`status: 'inactive'` 的 handle。测试或严格部署场景可以设置 `failFast: true`，让同步初始化错误直接阻止 Nest 启动；异步 OTLP 导出错误仍采用 fail-open，并通过 `degraded`、`lastError` 和 `onError` 暴露。
 
@@ -283,14 +352,14 @@ OTEL_TRACES_SAMPLER=parentbased_traceidratio
 OTEL_TRACES_SAMPLER_ARG=0.1
 ```
 
-也支持 `always_on`、`always_off`、`parentbased_always_on` 和 `parentbased_always_off`。HTTP/runtime/method metrics 不依赖 trace sampling。
+也支持 `always_on`、`always_off`、`parentbased_always_on` 和 `parentbased_always_off`。HTTP/runtime metrics 不依赖 trace sampling。
 
 ## 安全与隐私
 
+- `ObserveHttpInstrumentation` 默认只按白名单采集 header（`accept`、`content-type`、`user-agent`、`x-request-id`、`traceparent`），`Authorization`、Cookie、password、secret、token、API key 和手机号等敏感 header 会从白名单中剔除。
+- `ObserveHttpInstrumentation` 默认对客户端与服务端 span 的 URL query 参数脱敏（敏感参数值替换为 `REDACTED`）。
+- 使用裸 `HttpInstrumentation` 或第三方 instrumentation 时，它们遵循各自的上游默认配置；SDK 仍会在导出前通过 `SpanRedactionProcessor` 对敏感属性名、敏感文本、request body / db 参数类属性做最后一道脱敏。
 - 不采集 request body、完整 Redis value 或数据库参数。
-- HTTP header 只按白名单采集；默认仅包含 `accept`、`content-type`、`user-agent`、`x-request-id`、`traceparent`。
-- `Authorization`、Cookie、password、secret、token、API key 和手机号字段始终脱敏，即使误加入 header allowlist。
-- 常见签名、token、password 等 URL query 参数由 HTTP instrumentation 脱敏。
 - Batch processor 异步发送，带有有限队列、batch size、export timeout 和 metric cardinality limit。
 
 ## 资源属性
@@ -309,6 +378,16 @@ host.name
 
 `OTEL_RESOURCE_ATTRIBUTES` 可补充 `git.commit.sha`、`container.id` 等自定义资源信息。
 
+## 从 0.1.x 升级（0.2.0 破坏性变更）
+
+- 移除副作用入口 `@ryanzeng/nest-observe/register`：改为在 `src/observability.ts` 中显式调用 `observe()`，并在 `main.ts` 第一条 import 引入。
+- `ObserveModule.forRoot(options)` → `observe(options)` 负责初始化；`ObserveModule.forRoot()` 现在不接受参数，只做应用关闭时的 `shutdown()`。
+- 移除 `observe()` 中的 `providerTracing`、`controllerTracing`、`allowedHeaders` 选项：`allowedHeaders` 移入 `ObserveHttpInstrumentation({ allowedHeaders })`；Provider 方法级 span 与 `nestjs.method.*` 指标随自定义 Nest 适配一起移除。
+- 不再自动注册 HTTP/Nest instrumentation：显式传入 `new ObserveHttpInstrumentation()` 与 `new ObserveNestInstrumentation()`。
+- 移除 `ObserveHandle.addInstrumentations()` 与"后续 `observe()` 追加插桩"：只有第一次 `observe()` 调用会注册 `instrumentations`。
+- 移除自研 `HttpRequestMetrics`、`NestHttpMetricsInterceptor`、`NestMethodInstrumenter`、`CompatibleNestInstrumentation` 及对应指标；NestJS 支持改由官方 `@opentelemetry/instrumentation-nestjs-core@^0.74.0` 提供。
+- 升级 OpenTelemetry 依赖到 `@opentelemetry/sdk-trace@^3.2.0`、`sdk-metrics@^3.2.0`、`sdk-logs@^3.2.0`、`instrumentation@^0.303.0`、`instrumentation-http@^0.303.0`；最低 Node.js 版本提升到 22.15.0。
+
 ## 开发
 
 项目使用 TDD。完整检查：
@@ -317,5 +396,3 @@ host.name
 pnpm install
 pnpm check
 ```
-
-最低运行环境为 Node.js 20，支持 NestJS 10、11 和 12。
